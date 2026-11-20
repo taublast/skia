@@ -258,6 +258,220 @@ static sk_sp<SkData> make_dc_only_jpeg(bool eoi = false, bool truncatedScan = fa
     return SkData::MakeWithCopy(bytes.data(), bytes.size());
 }
 
+DEF_TEST(RustJpegCodec_MetadataRejectsInvalidSignatureWithoutDraining, r) {
+    std::vector<uint8_t> bytes(1024 * 1024, 0);
+    for (uint8_t firstByte : std::array<uint8_t, 2>{0, 0xFF}) {
+        bytes[0] = firstByte;
+        auto data = SkData::MakeWithCopy(bytes.data(), bytes.size());
+        for (bool inputComplete : {false, true}) {
+            auto stream = SkMemoryStream::Make(data);
+            auto reader = rust_jpeg::new_reader(
+                    std::make_unique<rust::stream::SkStreamAdapter>(stream.get()),
+                    data->size(),
+                    inputComplete);
+            REPORTER_ASSERT(r, reader->read_metadata() == rust_jpeg::DecodingResult::FormatError);
+            REPORTER_ASSERT(r, !reader->metadata_loaded());
+            REPORTER_ASSERT(
+                    r, stream->getPosition() <= 8192, "bytes read: %zu", stream->getPosition());
+        }
+    }
+}
+
+DEF_TEST(RustJpegCodec_MetadataReadsHeaderOnly, r) {
+    auto original = GetResourceAsData("images/mandrill_512_q075.jpg");
+    REPORTER_ASSERT(r, original);
+    if (!original) {
+        return;
+    }
+    const uint8_t sos[] = {0xFF, 0xDA};
+    const auto* sosMarker = std::search(original->bytes(),
+                                        original->bytes() + original->size(),
+                                        std::begin(sos),
+                                        std::end(sos));
+    const size_t sosOffset = sosMarker - original->bytes();
+    REPORTER_ASSERT(r, sosOffset + 6 < 8192);
+    if (sosOffset + 6 >= 8192) {
+        return;
+    }
+    // Place the SOS marker at the end of a read chunk, before its parameters.
+    const size_t boundaryPadding = 8192 - sosOffset - 6;
+    for (size_t padding : {size_t{0}, size_t{16384}, size_t{65000}, boundaryPadding}) {
+        std::vector<uint8_t> bytes = {0xFF, 0xD8};
+        if (padding) {
+            const size_t length = padding + 2;
+            bytes.insert(
+                    bytes.end(),
+                    {0xFF, 0xEF, static_cast<uint8_t>(length >> 8), static_cast<uint8_t>(length)});
+            bytes.insert(bytes.end(), padding, 0);
+        }
+        bytes.insert(bytes.end(), original->bytes() + 2, original->bytes() + original->size());
+        auto data = SkData::MakeWithCopy(bytes.data(), bytes.size());
+        for (auto state :
+             {SkJpegRustDecoder::InputState::kGrowing, SkJpegRustDecoder::InputState::kComplete}) {
+            auto stream = SkMemoryStream::Make(data);
+            auto* streamPtr = stream.get();
+            SkCodec::Result result;
+            auto codec = SkJpegRustDecoder::Decode(std::move(stream), &result, state);
+            REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, result);
+            REPORTER_ASSERT(r, codec);
+            if (!codec) {
+                continue;
+            }
+            const size_t bytesRead = streamPtr->getPosition();
+            if (!padding) {
+                REPORTER_ASSERT(r, bytesRead == 8192, "bytes read: %zu", bytesRead);
+            }
+            REPORTER_ASSERT(r, bytesRead <= padding + 2 * 8192, "bytes read: %zu", bytesRead);
+            REPORTER_ASSERT(r, bytesRead < data->size());
+
+            SkBitmap actual;
+            auto info = codec->getInfo().makeColorType(kN32_SkColorType);
+            if (!actual.tryAllocPixels(info)) {
+                ERRORF(r, "Pixel allocation failed");
+                continue;
+            }
+            REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, codec->getPixels(actual.pixmap()));
+            auto reference = decode_rust_jpeg(r, "images/mandrill_512_q075.jpg");
+            REPORTER_ASSERT(r, reference);
+            if (!reference) {
+                continue;
+            }
+            SkBitmap expected;
+            if (!expected.tryAllocPixels(info)) {
+                ERRORF(r, "Pixel allocation failed");
+                continue;
+            }
+            REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, reference->getPixels(expected.pixmap()));
+            REPORTER_ASSERT(r, actual.computeByteSize() == expected.computeByteSize());
+            REPORTER_ASSERT(
+                    r,
+                    !std::memcmp(
+                            actual.getPixels(), expected.getPixels(), actual.computeByteSize()));
+        }
+    }
+}
+
+static void check_metadata_compatibility_decode(skiatest::Reporter* r,
+                                                sk_sp<SkData> data,
+                                                const SkBitmap& expected) {
+    for (auto state :
+         {SkJpegRustDecoder::InputState::kGrowing, SkJpegRustDecoder::InputState::kComplete}) {
+        auto stream = SkMemoryStream::Make(data);
+        auto* streamPtr = stream.get();
+        SkCodec::Result result;
+        auto codec = SkJpegRustDecoder::Decode(std::move(stream), &result, state);
+        REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, result);
+        REPORTER_ASSERT(r, codec);
+        if (!codec) {
+            continue;
+        }
+        REPORTER_ASSERT(r, codec->dimensions() == expected.dimensions());
+        REPORTER_ASSERT(r, streamPtr->getPosition() == data->size());
+        SkBitmap actual;
+        if (!actual.tryAllocPixels(expected.info())) {
+            ERRORF(r, "Pixel allocation failed");
+            continue;
+        }
+        REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, codec->getPixels(actual.pixmap()));
+        REPORTER_ASSERT(
+                r,
+                !std::memcmp(actual.getPixels(), expected.getPixels(), expected.computeByteSize()));
+    }
+}
+
+DEF_TEST(RustJpegCodec_MetadataScannerMismatch, r) {
+    auto original = GetResourceAsData("images/mandrill_512_q075.jpg");
+    REPORTER_ASSERT(r, original);
+    if (!original) {
+        return;
+    }
+    auto reference = decode_rust_jpeg(r, "images/mandrill_512_q075.jpg");
+    REPORTER_ASSERT(r, reference);
+    if (!reference) {
+        return;
+    }
+    const auto info = reference->getInfo().makeColorType(kN32_SkColorType).makeColorSpace(nullptr);
+    SkBitmap expected;
+    if (!expected.tryAllocPixels(info)) {
+        ERRORF(r, "Pixel allocation failed");
+        return;
+    }
+    REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, reference->getPixels(expected.pixmap()));
+
+    for (size_t padding : {size_t{0}, size_t{65536}}) {
+        for (int count : {1, 8, 64}) {
+            // Zune accepts this padding, but the segment scanner rejects it.
+            std::vector<uint8_t> bytes = {0xFF, 0xD8, 0xFF, 0x00};
+            bytes.insert(bytes.end(), padding, 0);
+            for (int i = 0; i < count; ++i) {
+                bytes.insert(bytes.end(), {0xFF, 0xEF, 0xFF, 0xFF});
+                bytes.insert(bytes.end(), 65533, 0);
+            }
+            bytes.insert(bytes.end(), original->bytes() + 2, original->bytes() + original->size());
+            auto data = SkData::MakeWithCopy(bytes.data(), bytes.size());
+            check_metadata_compatibility_decode(r, std::move(data), expected);
+        }
+    }
+}
+
+DEF_TEST(RustJpegCodec_MetadataFalseScannerCompletion, r) {
+    auto original = GetResourceAsData("images/mandrill_512_q075.jpg");
+    REPORTER_ASSERT(r, original);
+    if (!original) {
+        return;
+    }
+    auto reference = decode_rust_jpeg(r, "images/mandrill_512_q075.jpg");
+    REPORTER_ASSERT(r, reference);
+    if (!reference) {
+        return;
+    }
+    SkBitmap expected;
+    const auto info = reference->getInfo().makeColorType(kN32_SkColorType).makeColorSpace(nullptr);
+    if (!expected.tryAllocPixels(info)) {
+        ERRORF(r, "Pixel allocation failed");
+        return;
+    }
+    REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, reference->getPixels(expected.pixmap()));
+    for (size_t padding : {65536, 1048576}) {
+        // The scanner stops at this SOS, which zune skips as an RST0 payload.
+        std::vector<uint8_t> bytes = {0xFF, 0xD8, 0xFF, 0xD0, 0, 4, 0xFF, 0xDA};
+        bytes.insert(bytes.end(), padding, 0);
+        bytes.insert(bytes.end(), original->bytes() + 2, original->bytes() + original->size());
+        check_metadata_compatibility_decode(
+                r, SkData::MakeWithCopy(bytes.data(), bytes.size()), expected);
+    }
+}
+
+DEF_TEST(RustJpegCodec_MetadataResumesAfterTemporaryEof, r) {
+    auto data = GetResourceAsData("images/mandrill_512_q075.jpg");
+    REPORTER_ASSERT(r, data);
+    if (!data) {
+        return;
+    }
+    for (size_t available : {0, 1, 100, 512}) {
+        auto stream = std::make_unique<HaltingStream>(data, available);
+        auto reader = make_rust_jpeg_reader_for_test(stream.get(), 0);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            REPORTER_ASSERT(r,
+                            reader->read_metadata() == rust_jpeg::DecodingResult::IncompleteInput);
+            REPORTER_ASSERT(r, stream->getPosition() == available);
+        }
+        stream->addNewData(data->size());
+        const auto result = reader->read_metadata();
+        REPORTER_ASSERT(r, result == rust_jpeg::DecodingResult::Success);
+        if (result != rust_jpeg::DecodingResult::Success) {
+            continue;
+        }
+        REPORTER_ASSERT(r, reader->metadata_loaded());
+        REPORTER_ASSERT(r, reader->width() == 512 && reader->height() == 512);
+        REPORTER_ASSERT(r, stream->getPosition() <= available + 8192);
+        REPORTER_ASSERT(r, stream->getPosition() < data->size());
+        const size_t position = stream->getPosition();
+        REPORTER_ASSERT(r, reader->read_metadata() == rust_jpeg::DecodingResult::Success);
+        REPORTER_ASSERT(r, stream->getPosition() == position);
+    }
+}
+
 #if defined(SK_CODEC_DECODES_JPEG)
 static int native_current_scan_rows(sk_sp<SkData> data,
                                     const SkImageInfo& info,
@@ -3150,6 +3364,11 @@ DEF_TEST(RustJpegEncode_color_formats, r) {
              kOpaque_SkAlphaType,
              SK_ColorRED,
              SkJpegEncoder::AlphaOption::kIgnore},
+            {"BGR_888x (4-byte opaque)",
+             kBGR_888x_SkColorType,
+             kOpaque_SkAlphaType,
+             SK_ColorRED,
+             SkJpegEncoder::AlphaOption::kIgnore},
     };
 
     for (const auto& tc : kTestCases) {
@@ -3171,6 +3390,87 @@ DEF_TEST(RustJpegEncode_color_formats, r) {
         REPORTER_ASSERT(r, dst.bytesWritten() > 0);
     }
 }
+
+#if defined(SK_CODEC_ENCODES_JPEG) && defined(SK_CODEC_DECODES_JPEG)
+DEF_TEST(RustJpegEncode_matches_cpp_encoder, r) {
+    constexpr int kWidth = 40;
+    constexpr int kHeight = 24;
+    SkImageInfo info = SkImageInfo::Make(kWidth, kHeight, kRGBA_8888_SkColorType, kOpaque_SkAlphaType);
+    SkBitmap bitmap;
+    REPORTER_ASSERT(r, bitmap.tryAllocPixels(info));
+
+    constexpr uint8_t kStrokeRow[8] = {0, 0, 0, 246, 255, 255, 255, 255};
+    for (int y = 0; y < kHeight; ++y) {
+        uint8_t* row = static_cast<uint8_t*>(bitmap.getAddr(0, y));
+        for (int x = 0; x < kWidth; ++x) {
+            uint8_t* px = row + x * 4;
+            if (y < 16 && x < 16) {
+                if (y <= 2) {
+                    px[0] = 30;
+                    px[1] = 144;
+                    px[2] = 255;
+                } else {
+                    px[0] = 50;
+                    px[1] = 205;
+                    px[2] = 50;
+                }
+            } else if (y < 16) {
+                uint8_t v = kStrokeRow[x % 8];
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+            } else if (x < 16) {
+                px[0] = 255;
+                px[1] = 218;
+                px[2] = 185;
+            } else {
+                px[0] = static_cast<uint8_t>((x * 17 + y * 31) & 0xFF);
+                px[1] = static_cast<uint8_t>((x * 43 + y * 13) & 0xFF);
+                px[2] = static_cast<uint8_t>((x * 29 + y * 59) & 0xFF);
+            }
+            px[3] = 0xFF;
+        }
+    }
+
+    SkJpegEncoder::Options options;
+    options.fQuality = 85;
+    options.fDownsample = SkJpegEncoder::Downsample::k420;
+
+    SkDynamicMemoryWStream cppStream, rustStream;
+    REPORTER_ASSERT(r, SkJpegEncoder::Encode(&cppStream, bitmap.pixmap(), options));
+    REPORTER_ASSERT(r, SkJpegRustEncoder::Encode(&rustStream, bitmap.pixmap(), options));
+
+    SkCodec::Result cppRes, rustRes;
+    std::unique_ptr<SkCodec> cppCodec =
+            SkJpegDecoder::Decode(SkMemoryStream::Make(cppStream.detachAsData()), &cppRes);
+    std::unique_ptr<SkCodec> rustCodec =
+            SkJpegDecoder::Decode(SkMemoryStream::Make(rustStream.detachAsData()), &rustRes);
+    REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, cppRes);
+    REPORTER_ASSERT_SUCCESSFUL_CODEC_RESULT(r, rustRes);
+    if (!cppCodec || !rustCodec) {
+        return;
+    }
+
+    SkBitmap cppDecoded, rustDecoded;
+    REPORTER_ASSERT(r, cppDecoded.tryAllocPixels(info));
+    REPORTER_ASSERT(r, rustDecoded.tryAllocPixels(info));
+    REPORTER_ASSERT(r, cppCodec->getPixels(cppDecoded.pixmap()) == SkCodec::kSuccess);
+    REPORTER_ASSERT(r, rustCodec->getPixels(rustDecoded.pixmap()) == SkCodec::kSuccess);
+
+    const float tols[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto error = std::function<ComparePixmapsErrorReporter>([&](int x, int y, const float diffs[4]) {
+        ERRORF(r,
+               "Encoded pixel differs at (%d, %d): diffs=(%f, %f, %f, %f)",
+               x,
+               y,
+               diffs[0],
+               diffs[1],
+               diffs[2],
+               diffs[3]);
+    });
+    ComparePixels(rustDecoded.pixmap(), cppDecoded.pixmap(), tols, error);
+}
+#endif  // defined(SK_CODEC_ENCODES_JPEG) && defined(SK_CODEC_DECODES_JPEG)
 
 #endif  // defined(SK_CODEC_ENCODES_JPEG_WITH_RUST)
 
