@@ -19,7 +19,11 @@
 #ifdef SK_BUILD_FOR_IOS
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#include <TargetConditionals.h>
+// Mac Catalyst builds as iOS on the macOS SDK, which has no MobileCoreServices.
+#if !TARGET_OS_MACCATALYST
 #include <MobileCoreServices/MobileCoreServices.h>
+#endif
 #endif
 
 namespace {
