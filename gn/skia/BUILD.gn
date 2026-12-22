@@ -32,6 +32,9 @@ if (is_ios && xcode_sysroot == "") {
     if (ios_use_simulator) {
       sdk = "iphonesimulator"
     }
+    if (ios_use_catalyst) {
+      sdk = "macosx"
+    }
   }
   xcode_sysroot =
       exec_script("../find_xcode_sysroot.py", [ sdk ], "trim string")
@@ -52,6 +55,14 @@ config("default") {
   cflags_c = []
   cflags_cc = []
   cflags_objcc = []
+  if (ios_use_catalyst) {
+    cflags_objcc += [
+      "-iframework",
+      "$xcode_sysroot/System/iOSSupport/System/Library/Frameworks",
+      "-isystem",
+      "$xcode_sysroot/System/iOSSupport/usr/include",
+    ]
+  }
   defines = []
   ldflags = []
   libs = []
